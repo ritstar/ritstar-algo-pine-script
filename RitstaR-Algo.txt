@@ -1,0 +1,328 @@
+// ============================================================
+//  RitstaR-Algo — Custom Build v1.2
+//  Pine Script v5 | Non-Repainting | Bar-Close Confirmed
+//  Fixed: One-leg state machine + cooldown + clean labels
+// ============================================================
+
+//@version=5
+indicator("RitstaR-Algo", shorttitle="RitstaR", overlay=true, max_labels_count=500, max_lines_count=500)
+
+// ─────────────────────────────────────────────────────────────
+// INPUTS
+// ─────────────────────────────────────────────────────────────
+
+grp_trend  = "📈 Trend Settings"
+grp_mom    = "⚡ Momentum Settings"
+grp_vol    = "🔊 Volatility & Volume"
+grp_sig    = "🎯 Signal Settings"
+grp_tp_sl  = "🛡 TP / SL Settings"
+grp_visual = "🎨 Visual Settings"
+
+ema_fast   = input.int(21,   "Fast EMA",                  group=grp_trend, minval=5)
+ema_slow   = input.int(55,   "Slow EMA",                  group=grp_trend, minval=10)
+ema_trend  = input.int(200,  "Trend EMA",                 group=grp_trend, minval=50)
+htf        = input.timeframe("60", "HTF Bias Timeframe",  group=grp_trend)
+
+rsi_len    = input.int(14,   "RSI Length",                group=grp_mom, minval=5)
+rsi_ob     = input.int(65,   "RSI Overbought",            group=grp_mom, minval=55, maxval=85)
+rsi_os     = input.int(35,   "RSI Oversold",              group=grp_mom, minval=15, maxval=45)
+macd_fast  = input.int(12,   "MACD Fast",                 group=grp_mom)
+macd_slow  = input.int(26,   "MACD Slow",                 group=grp_mom)
+macd_sig   = input.int(9,    "MACD Signal",               group=grp_mom)
+
+atr_len    = input.int(14,   "ATR Length",                group=grp_vol)
+atr_mult   = input.float(1.5,"ATR Mult (Signal Gate)",    group=grp_vol, step=0.1)
+vol_thresh = input.float(1.3,"Volume Threshold (x avg)",  group=grp_vol, step=0.1)
+vol_len    = input.int(20,   "Volume MA Length",          group=grp_vol)
+
+min_score  = input.int(4,    "Min Entry Score (1-6)",     group=grp_sig, minval=1, maxval=6)
+exit_score = input.int(2,    "Exit score threshold",      group=grp_sig, minval=1, maxval=5)
+cooldown   = input.int(5,    "Cooldown bars after exit",  group=grp_sig, minval=1, maxval=50,
+             tooltip="Number of bars to wait after an EXIT before a new entry is allowed")
+
+tp1_mult   = input.float(1.5,"TP1 ATR Multiplier",        group=grp_tp_sl, step=0.1)
+tp2_mult   = input.float(3.0,"TP2 ATR Multiplier",        group=grp_tp_sl, step=0.1)
+sl_mult    = input.float(1.2,"SL  ATR Multiplier",        group=grp_tp_sl, step=0.1)
+show_tp_sl = input.bool(true, "Show TP / SL Lines",       group=grp_tp_sl)
+
+bull_col   = input.color(color.new(#00E676, 0),  "Buy Color",   group=grp_visual)
+bear_col   = input.color(color.new(#FF1744, 0),  "Sell Color",  group=grp_visual)
+exit_col   = input.color(color.new(#FFD600, 0),  "Exit Color",  group=grp_visual)
+show_emas  = input.bool(true,  "Show EMAs",               group=grp_visual)
+show_bg    = input.bool(true,  "Show Trend Background",   group=grp_visual)
+
+// ─────────────────────────────────────────────────────────────
+// INDICATORS
+// ─────────────────────────────────────────────────────────────
+
+ema_f = ta.ema(close, ema_fast)
+ema_s = ta.ema(close, ema_slow)
+ema_t = ta.ema(close, ema_trend)
+
+htf_close = request.security(syminfo.tickerid, htf, close[1],                    lookahead=barmerge.lookahead_off)
+htf_ema_f = request.security(syminfo.tickerid, htf, ta.ema(close, ema_fast)[1],  lookahead=barmerge.lookahead_off)
+htf_ema_s = request.security(syminfo.tickerid, htf, ta.ema(close, ema_slow)[1],  lookahead=barmerge.lookahead_off)
+
+htf_bull = htf_ema_f > htf_ema_s and htf_close > htf_ema_f
+htf_bear = htf_ema_f < htf_ema_s and htf_close < htf_ema_f
+
+ltf_bull = ema_f > ema_s and close > ema_t
+ltf_bear = ema_f < ema_s and close < ema_t
+
+trend_bull = ltf_bull and htf_bull
+trend_bear = ltf_bear and htf_bear
+
+swing_high = ta.highest(high, 20)[1]
+swing_low  = ta.lowest(low,  20)[1]
+bos_bull   = ta.crossover(close, swing_high)
+bos_bear   = ta.crossunder(close, swing_low)
+
+rsi = ta.rsi(close, rsi_len)
+[macd_line, signal_line, hist] = ta.macd(close, macd_fast, macd_slow, macd_sig)
+
+rsi_bull_ok    = rsi > 50 and rsi < rsi_ob
+rsi_bear_ok    = rsi < 50 and rsi > rsi_os
+rsi_surge_bull = rsi[1] < 45 and rsi > 50
+rsi_surge_bear = rsi[1] > 55 and rsi < 50
+
+macd_bull       = macd_line > signal_line and hist > hist[1] and hist > 0
+macd_bear       = macd_line < signal_line and hist < hist[1] and hist < 0
+macd_cross_bull = ta.crossover(macd_line, signal_line)
+macd_cross_bear = ta.crossunder(macd_line, signal_line)
+
+atr         = ta.atr(atr_len)
+atr_ma      = ta.sma(atr, atr_len * 2)
+vol_gate_ok = atr > atr_ma * 0.6 and atr < atr_ma * atr_mult * 1.5
+
+body      = math.abs(close - open)
+body_bull = close > open and body > atr * 0.4
+body_bear = close < open and body > atr * 0.4
+
+vol_ma    = ta.sma(volume, vol_len)
+vol_surge = volume > vol_ma * vol_thresh
+
+// ─────────────────────────────────────────────────────────────
+// SCORING
+// ─────────────────────────────────────────────────────────────
+
+bull_score = (trend_bull ? 1 : 0)
+           + (bos_bull   ? 1 : 0)
+           + ((rsi_bull_ok  or rsi_surge_bull) ? 1 : 0)
+           + ((macd_bull    or macd_cross_bull) ? 1 : 0)
+           + ((vol_gate_ok  and body_bull)      ? 1 : 0)
+           + (vol_surge     ? 1 : 0)
+
+bear_score = (trend_bear ? 1 : 0)
+           + (bos_bear   ? 1 : 0)
+           + ((rsi_bear_ok  or rsi_surge_bear) ? 1 : 0)
+           + ((macd_bear    or macd_cross_bear) ? 1 : 0)
+           + ((vol_gate_ok  and body_bear)      ? 1 : 0)
+           + (vol_surge     ? 1 : 0)
+
+// ─────────────────────────────────────────────────────────────
+// ONE-LEG STATE MACHINE
+//
+//  States:  0 = FLAT   1 = LONG   2 = SHORT
+//
+//  Key fix: All signal booleans are computed using the PREVIOUS
+//  bar's trade_state (via nz trick on var), so the state update
+//  and signal evaluation never collide on the same bar.
+//  A cooldown counter also blocks re-entry for N bars after exit.
+// ─────────────────────────────────────────────────────────────
+
+var int   trade_state    = 0
+var float entry_atr      = na
+var float entry_price    = na
+var int   bars_since_exit = 999   // starts high so first entry is allowed
+
+// Increment cooldown counter every bar
+bars_since_exit := bars_since_exit + 1
+
+// Read state from PREVIOUS bar using trade_state[0] — it's var so it
+// holds the value set at end of previous bar when we read it here
+int  prev_state = trade_state
+
+// ── Determine signals using prev_state (no same-bar collision) ──
+is_conf = barstate.isconfirmed
+
+can_enter    = is_conf and prev_state == 0 and bars_since_exit >= cooldown
+
+enter_long   = can_enter and bull_score >= min_score and bull_score > bear_score
+enter_short  = can_enter and bear_score >= min_score and bear_score > bull_score
+
+// Only one direction can fire per bar (bull wins ties broken by > above)
+// Extra guard: if both somehow true, pick stronger score
+enter_long  := enter_long  and not enter_short
+enter_short := enter_short and not enter_long
+
+exit_long    = is_conf and prev_state == 1
+             and (bear_score >= min_score or bull_score <= exit_score)
+
+exit_short   = is_conf and prev_state == 2
+             and (bull_score >= min_score or bear_score <= exit_score)
+
+// ── Apply state transitions ──
+if enter_long
+    trade_state    := 1
+    entry_atr      := atr
+    entry_price    := close
+
+if enter_short
+    trade_state    := 2
+    entry_atr      := atr
+    entry_price    := close
+
+if exit_long or exit_short
+    trade_state      := 0
+    bars_since_exit  := 0     // reset cooldown
+
+// ─────────────────────────────────────────────────────────────
+// TP / SL LINES
+// ─────────────────────────────────────────────────────────────
+
+if enter_long and show_tp_sl
+    ep = close
+    ea = entry_atr
+    line.new(bar_index, ep + ea * tp1_mult, bar_index + 40, ep + ea * tp1_mult, color=color.new(#00BCD4, 0), width=1, style=line.style_dashed)
+    line.new(bar_index, ep + ea * tp2_mult, bar_index + 40, ep + ea * tp2_mult, color=color.new(#00BCD4, 0), width=2, style=line.style_dashed)
+    line.new(bar_index, ep - ea * sl_mult,  bar_index + 40, ep - ea * sl_mult,  color=color.new(#FF5722, 0), width=1, style=line.style_dashed)
+
+if enter_short and show_tp_sl
+    ep = close
+    ea = entry_atr
+    line.new(bar_index, ep - ea * tp1_mult, bar_index + 40, ep - ea * tp1_mult, color=color.new(#00BCD4, 0), width=1, style=line.style_dashed)
+    line.new(bar_index, ep - ea * tp2_mult, bar_index + 40, ep - ea * tp2_mult, color=color.new(#00BCD4, 0), width=2, style=line.style_dashed)
+    line.new(bar_index, ep + ea * sl_mult,  bar_index + 40, ep + ea * sl_mult,  color=color.new(#FF5722, 0), width=1, style=line.style_dashed)
+
+// ─────────────────────────────────────────────────────────────
+// LABELS — yloc.belowbar / yloc.abovebar (bar-relative, always
+//          follow the candle on scroll/pan/zoom)
+// ─────────────────────────────────────────────────────────────
+
+if enter_long
+    ep = close
+    ea = entry_atr
+    lbl_txt = "▲ BUY  " + str.tostring(bull_score) + "/6"
+              + (show_tp_sl ?
+                 "\nSL "   + str.tostring(math.round(ep - ea * sl_mult,  2))
+                 + "  TP1 " + str.tostring(math.round(ep + ea * tp1_mult, 2))
+                 + "  TP2 " + str.tostring(math.round(ep + ea * tp2_mult, 2)) : "")
+    label.new(bar_index, na, lbl_txt,
+              color=color.new(bull_col, 15), textcolor=color.white,
+              style=label.style_label_up, size=size.small, yloc=yloc.belowbar)
+
+if enter_short
+    ep = close
+    ea = entry_atr
+    lbl_txt = "▼ SELL  " + str.tostring(bear_score) + "/6"
+              + (show_tp_sl ?
+                 "\nSL "   + str.tostring(math.round(ep + ea * sl_mult,  2))
+                 + "  TP1 " + str.tostring(math.round(ep - ea * tp1_mult, 2))
+                 + "  TP2 " + str.tostring(math.round(ep - ea * tp2_mult, 2)) : "")
+    label.new(bar_index, na, lbl_txt,
+              color=color.new(bear_col, 15), textcolor=color.white,
+              style=label.style_label_down, size=size.small, yloc=yloc.abovebar)
+
+if exit_long
+    rsn = bear_score >= min_score ? "→ SELL" : "Weak"
+    label.new(bar_index, na, "✕ EXIT LONG  " + rsn,
+              color=color.new(exit_col, 15), textcolor=color.black,
+              style=label.style_label_down, size=size.small, yloc=yloc.abovebar)
+
+if exit_short
+    rsn = bull_score >= min_score ? "→ BUY" : "Weak"
+    label.new(bar_index, na, "✕ EXIT SHORT  " + rsn,
+              color=color.new(exit_col, 15), textcolor=color.black,
+              style=label.style_label_up, size=size.small, yloc=yloc.belowbar)
+
+// ─────────────────────────────────────────────────────────────
+// SHAPE MARKERS (tiny — complement labels)
+// ─────────────────────────────────────────────────────────────
+
+plotshape(enter_long,  "BUY",        shape.triangleup,   location.belowbar, color=bull_col, size=size.tiny)
+plotshape(enter_short, "SELL",       shape.triangledown, location.abovebar, color=bear_col, size=size.tiny)
+plotshape(exit_long,   "Exit Long",  shape.xcross,       location.abovebar, color=exit_col, size=size.tiny)
+plotshape(exit_short,  "Exit Short", shape.xcross,       location.belowbar, color=exit_col, size=size.tiny)
+
+// ─────────────────────────────────────────────────────────────
+// EMAs + BACKGROUNDS
+// ─────────────────────────────────────────────────────────────
+
+plot(show_emas ? ema_f : na, "EMA Fast",  color=color.new(#2196F3, 0),  linewidth=1)
+plot(show_emas ? ema_s : na, "EMA Slow",  color=color.new(#FF9800, 0),  linewidth=1)
+plot(show_emas ? ema_t : na, "EMA Trend", color=color.new(#9E9E9E, 40), linewidth=2)
+
+bg_col   = show_bg ? (trend_bull ? color.new(#00E676, 96) : trend_bear ? color.new(#FF1744, 96) : na) : na
+bgcolor(bg_col, title="Trend Background")
+
+trade_bg = trade_state == 1 ? color.new(#00E676, 92) : trade_state == 2 ? color.new(#FF1744, 92) : na
+bgcolor(trade_bg, title="Active Trade Highlight")
+
+// ─────────────────────────────────────────────────────────────
+// DASHBOARD
+// ─────────────────────────────────────────────────────────────
+
+var table dash = table.new(position.top_right, 2, 9,
+                  bgcolor=color.new(#1A1A2E, 5),
+                  border_color=color.new(#444444, 40), border_width=1,
+                  frame_color=color.new(#00E5FF, 60), frame_width=1)
+
+score_col(s) => s >= 5 ? color.new(#00E676, 0) : s >= 3 ? color.new(#FFC107, 0) : color.new(#FF5722, 0)
+
+if barstate.islast
+    table.cell(dash, 0, 0, "RitstaR DASHBOARD",
+               text_color=color.new(#00E5FF, 0), bgcolor=color.new(#0D0D1A, 5),
+               text_size=size.small, text_halign=text.align_center)
+    table.merge_cells(dash, 0, 0, 1, 0)
+
+    state_txt = trade_state == 1 ? "LONG" : trade_state == 2 ? "SHORT" : "FLAT"
+    state_c   = trade_state == 1 ? color.new(#00E676,0) : trade_state == 2 ? color.new(#FF1744,0) : color.gray
+    table.cell(dash, 0, 1, "Trade State", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 1, state_txt, text_color=state_c, text_size=size.small)
+
+    trend_txt = trend_bull ? "BULL" : trend_bear ? "BEAR" : "NEUTRAL"
+    trend_c   = trend_bull ? color.new(#00E676,0) : trend_bear ? color.new(#FF1744,0) : color.gray
+    table.cell(dash, 0, 2, "Trend Bias", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 2, trend_txt, text_color=trend_c, text_size=size.tiny)
+
+    htf_txt = htf_bull ? "BULL" : htf_bear ? "BEAR" : "NEUTRAL"
+    htf_c   = htf_bull ? color.new(#00E676,0) : htf_bear ? color.new(#FF1744,0) : color.gray
+    table.cell(dash, 0, 3, "HTF Bias", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 3, htf_txt, text_color=htf_c, text_size=size.tiny)
+
+    mom_bull = (rsi_bull_ok or rsi_surge_bull) and (macd_bull or macd_cross_bull)
+    mom_bear = (rsi_bear_ok or rsi_surge_bear) and (macd_bear or macd_cross_bear)
+    mom_txt  = mom_bull ? "BULL" : mom_bear ? "BEAR" : "MIXED"
+    mom_c    = mom_bull ? color.new(#00E676,0) : mom_bear ? color.new(#FF1744,0) : color.gray
+    table.cell(dash, 0, 4, "Momentum", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 4, mom_txt, text_color=mom_c, text_size=size.tiny)
+
+    vlt_txt = vol_gate_ok ? "ACTIVE" : "LOW"
+    vlt_c   = vol_gate_ok ? color.new(#00E676,0) : color.gray
+    table.cell(dash, 0, 5, "Volatility", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 5, vlt_txt, text_color=vlt_c, text_size=size.tiny)
+
+    vol_txt = vol_surge ? "SURGE" : "NORMAL"
+    vol_c   = vol_surge ? color.new(#00E676,0) : color.gray
+    table.cell(dash, 0, 6, "Volume", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 6, vol_txt, text_color=vol_c, text_size=size.tiny)
+
+    table.cell(dash, 0, 7, "Bull Score", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 7, str.tostring(bull_score) + " / 6",
+               text_color=score_col(bull_score), text_size=size.small,
+               bgcolor=color.new(score_col(bull_score), 80))
+
+    table.cell(dash, 0, 8, "Bear Score", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 8, str.tostring(bear_score) + " / 6",
+               text_color=score_col(bear_score), text_size=size.small,
+               bgcolor=color.new(score_col(bear_score), 80))
+
+// ─────────────────────────────────────────────────────────────
+// ALERTS
+// ─────────────────────────────────────────────────────────────
+
+alertcondition(enter_long,  "GZA V2α — BUY Entry",   "BUY  | {{ticker}} {{interval}}")
+alertcondition(enter_short, "GZA V2α — SELL Entry",  "SELL | {{ticker}} {{interval}}")
+alertcondition(exit_long,   "GZA V2α — Exit Long",   "EXIT LONG  | {{ticker}} {{interval}}")
+alertcondition(exit_short,  "GZA V2α — Exit Short",  "EXIT SHORT | {{ticker}} {{interval}}")
+alertcondition(enter_long or enter_short or exit_long or exit_short, "GZA V2α — Any Signal", "Signal | {{ticker}}")
